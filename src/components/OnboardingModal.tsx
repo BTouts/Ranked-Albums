@@ -1,5 +1,5 @@
 import { useState } from "react"
-import { GENRES, fetchGenreAlbums } from "../services/musicbrainz"
+import { GENRES, fetchGenreAlbums } from "../services/albumSearch"
 import type { Album } from "../types/Album"
 import AlbumTile from "./AlbumTile"
 

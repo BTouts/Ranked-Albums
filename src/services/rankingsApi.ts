@@ -1,5 +1,6 @@
 import { supabase } from "./supabaseClient"
 import type { Album } from "../types/Album"
+import { albumKey } from "./albumMatch"
 
 
 export async function fetchUserRankings(userId: string): Promise<Album[]> {
@@ -38,6 +39,39 @@ export async function fetchUserRankings(userId: string): Promise<Album[]> {
   })
 
   return result
+}
+
+const escapeLike = (s: string) => s.replace(/[\\%_]/g, "\\$&")
+
+/**
+ * Search merges results from several catalogs (iTunes, Deezer, MusicBrainz), so
+ * the same album can arrive with different ids. Before an album is saved, reuse
+ * the id of any album already in the DB with the same artist + title — the first
+ * id saved for an album wins — so it isn't ranked twice or split across Charts.
+ * On any lookup error the albums are returned unchanged.
+ */
+export async function canonicalizeAlbums(albums: Album[]): Promise<Album[]> {
+  const known = new Map<string, { id: string; cover_url: string | null; year: string | null }>()
+  const artists = [...new Set(albums.map(a => a.artist))]
+
+  await Promise.all(artists.map(async artist => {
+    const { data, error } = await supabase
+      .from("albums")
+      .select("id, title, artist, year, cover_url")
+      .ilike("artist", escapeLike(artist))
+      .limit(500)
+    if (error) { console.warn("Album lookup failed:", error); return }
+    for (const row of data ?? []) {
+      const k = albumKey(row)
+      if (!known.has(k)) known.set(k, row)
+    }
+  }))
+
+  return albums.map(a => {
+    const match = known.get(albumKey(a))
+    if (!match || match.id === a.id) return a
+    return { ...a, id: match.id, coverUrl: match.cover_url ?? a.coverUrl, year: match.year ?? a.year }
+  })
 }
 
 export async function saveRanking(userId: string, album: Album) {
