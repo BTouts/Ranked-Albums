@@ -49,13 +49,21 @@ test("cancel during placement does not add album to rankings", async ({ page }) 
   // Reaching here confirms we returned to My Albums successfully — the cancel worked
 })
 
-test("extended catalog search shows MusicBrainz results", async ({ page }) => {
+test("extended catalog runs automatically when nothing matches", async ({ page }) => {
   await page.fill('input[placeholder*="Kendrick"]', "obscure test query xyz123")
-  await page.waitForTimeout(400)
-  const fallbackBtn = page.locator('text=Try extended catalog search')
-  await expect(fallbackBtn).toBeVisible({ timeout: 3000 })
-  await fallbackBtn.click()
   await expect(
-    page.locator('text=Extended results').or(page.locator('text=No extended results'))
-  ).toBeVisible({ timeout: 10000 })
+    page.locator('text=From the extended catalog')
+      .or(page.locator('text=No matches in the extended catalog'))
+      .or(page.locator('text=extended catalog (MusicBrainz) is busy'))
+  ).toBeVisible({ timeout: 20000 })
+})
+
+test("finds albums missing from Apple's search index", async ({ page }) => {
+  await page.fill('input[placeholder*="Kendrick"]', "phoebe bridgers punisher")
+  await expect(page.locator('img[alt="Punisher"]').first()).toBeAttached({ timeout: 8000 })
+})
+
+test("artist search shows their discography", async ({ page }) => {
+  await page.fill('input[placeholder*="Kendrick"]', "radiohead")
+  await expect(page.locator('text=More by Radiohead').or(page.locator("text=That's every album by Radiohead"))).toBeVisible({ timeout: 10000 })
 })

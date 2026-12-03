@@ -1,8 +1,9 @@
-import { useState, useEffect, useRef } from "react"
+import { useState, useEffect, useRef, useMemo, useCallback } from "react"
 import type { Album } from "./types/Album"
 import { supabase } from "./services/supabaseClient"
-import { searchAlbums } from "./services/musicbrainz"
-import { fetchUserRankings, saveRanking, deleteRanking, deleteAllRankings } from "./services/rankingsApi"
+import { searchAlbums, getCachedSearch, isAbortError, type SearchState } from "./services/albumSearch"
+import { albumKey } from "./services/albumMatch"
+import { fetchUserRankings, saveRanking, deleteRanking, deleteAllRankings, canonicalizeAlbums } from "./services/rankingsApi"
 import { fetchProfile, upsertProfile } from "./services/profilesApi"
 import { resetOnboarding } from "./utils/onboardingState"
 import { updateRatings } from "./services/elo"
@@ -88,7 +89,8 @@ function App() {
   const [page, setPage] = useState<Page>("rankings")
   const [returnPage, setReturnPage] = useState<Page>("search")
   const [query, setQuery] = useState("")
-  const [results, setResults] = useState<Album[]>([])
+  const [search, setSearch] = useState<SearchState>({ status: "idle", outcome: null })
+  const [searchAttempt, setSearchAttempt] = useState(0)
   const [ranked, setRanked] = useState<Album[]>([])
   const [loadingRankings, setLoadingRankings] = useState(true)
   const [challenger, setChallenger] = useState<Album | null>(null)
@@ -131,21 +133,54 @@ function App() {
     fetchPendingRequests(user.id).then(reqs => setPendingFriendCount(reqs.length))
   }, [user])
 
-  // Search with debounce + abort
+  // Search with debounce + abort. Previous results stay on screen (dimmed)
+  // while the next query loads; cached queries render instantly.
   useEffect(() => {
-    if (query.length < 2) { setResults([]); return }
+    if (query.trim().length < 2) { setSearch({ status: "idle", outcome: null }); return }
+    const cached = getCachedSearch(query)
+    if (cached) { setSearch({ status: "done", outcome: cached }); return }
+
+    setSearch(s => ({ status: "loading", outcome: s.outcome }))
     const controller = new AbortController()
     const timer = setTimeout(async () => {
-      const albums = await searchAlbums(query, controller.signal)
-      if (!controller.signal.aborted) setResults(albums)
+      try {
+        const outcome = await searchAlbums(query, controller.signal)
+        if (!controller.signal.aborted) setSearch({ status: "done", outcome })
+      } catch (err) {
+        if (controller.signal.aborted || isAbortError(err)) return
+        setSearch({ status: "error", outcome: null, error: err instanceof Error ? err.message : "Search failed." })
+      }
     }, 300)
     return () => { clearTimeout(timer); controller.abort() }
-  }, [query])
+  }, [query, searchAttempt])
+
+  // An album counts as ranked if its id OR its artist+title matches one you've
+  // ranked — the same album can come from iTunes, Deezer, or MusicBrainz.
+  const rankedIds = useMemo(() => new Set(ranked.map(a => a.id)), [ranked])
+  const rankedKeys = useMemo(() => new Set(ranked.map(albumKey)), [ranked])
+  const isRanked = useCallback((a: Album) => rankedIds.has(a.id) || rankedKeys.has(albumKey(a)), [rankedIds, rankedKeys])
+
+  /** Map albums to the ids already used in the DB, drop ones you've ranked and in-batch duplicates. */
+  const prepareNewAlbums = async (albums: Album[]): Promise<Album[]> => {
+    const canonical = await canonicalizeAlbums(albums)
+    const seen = new Set<string>()
+    return canonical.filter(a => {
+      const k = albumKey(a)
+      if (isRanked(a) || seen.has(k)) return false
+      seen.add(k)
+      return true
+    })
+  }
 
   const goToSearch = () => setPage("search")
 
   // Add a new album — kicks off placement matches
   const startComparison = async (album: Album, returnTo: Page = "search") => {
+    const [prepared] = await prepareNewAlbums([album])
+    if (prepared) await beginPlacement(prepared, returnTo)
+  }
+
+  const beginPlacement = async (album: Album, returnTo: Page) => {
     if (ranked.find(a => a.id === album.id)) return
     setReturnPage(returnTo)
     const matchCount = Math.min(6, ranked.length)
@@ -170,7 +205,7 @@ function App() {
         }
       }
       setPage(returnTo === "search" ? "rankings" : returnTo)
-      if (returnTo === "search") { setQuery(""); setResults([]) }
+      if (returnTo === "search") { setQuery("") }
       return
     }
     const firstOpponent = pickOpponent(newAlbum, ranked)
@@ -182,23 +217,23 @@ function App() {
   }
 
   // Add multiple albums from search — full placement (up to 6 matches each)
-  const startMultiAdd = (albums: Album[]) => {
+  const startMultiAdd = async (albums: Album[]) => {
     onboardingQueue.current = false
-    const toAdd = albums.filter(a => !ranked.find(r => r.id === a.id))
+    const toAdd = await prepareNewAlbums(albums)
     if (toAdd.length === 0) return
     const [first, ...rest] = toAdd
     addQueue.current = rest
-    startComparison(first)
+    beginPlacement(first, "search")
   }
 
   // Add albums from onboarding — reduced placement (up to 2 matches each) so the flow is quick
   const startOnboardingAdd = async (albums: Album[]) => {
     onboardingQueue.current = true
-    const toAdd = albums.filter(a => !ranked.find(r => r.id === a.id))
+    const toAdd = await prepareNewAlbums(albums)
     if (toAdd.length === 0) return
     const [first, ...rest] = toAdd
     addQueue.current = rest
-    await startComparison(first, "rankings")
+    await beginPlacement(first, "rankings")
   }
 
   // Re-rank an already-placed album
@@ -309,7 +344,7 @@ function App() {
         setChallenger(null)
         setOpponent(null)
         setPage("rankings")
-        if (returnPage === "search") { setQuery(""); setResults([]) }
+        if (returnPage === "search") { setQuery("") }
         return
       }
 
@@ -321,7 +356,7 @@ function App() {
         setOpponent(null)
         setChallenger(null)
         setPage(returnPage)
-        if (returnPage === "search") { setQuery(""); setResults([]) }
+        if (returnPage === "search") { setQuery("") }
       } else {
         setOpponent(nextOpponent)
       }
@@ -402,7 +437,7 @@ function App() {
                 <button
                   key={p}
                   onClick={() => {
-                    if (p === "rankings") { setQuery(""); setResults([]) }
+                    if (p === "rankings") { setQuery("") }
                     setPage(p)
                   }}
                   className={`relative text-sm font-medium pb-0.5 transition-colors border-b ${
@@ -451,16 +486,17 @@ function App() {
           <SearchPage
             query={query}
             onQueryChange={setQuery}
-            results={results}
+            search={search}
+            onRetry={() => setSearchAttempt(n => n + 1)}
             onCompare={startComparison}
             onAddMultiple={startMultiAdd}
-            rankedIds={new Set(ranked.map(a => a.id))}
+            isRanked={isRanked}
           />
         )}
         {page === "global" && (
           <GlobalPage
             onAddAlbum={(album) => startComparison(album, "global")}
-            rankedIds={new Set(ranked.map(a => a.id))}
+            rankedIds={rankedIds}
           />
         )}
         {page === "friends" && (
@@ -468,7 +504,7 @@ function App() {
             user={user}
             onPendingCountChange={setPendingFriendCount}
             onAddAlbum={(album) => startComparison(album, "friends")}
-            rankedIds={new Set(ranked.map(a => a.id))}
+            rankedIds={rankedIds}
           />
         )}
         {page === "profile" && (
@@ -491,7 +527,7 @@ function App() {
       <nav className="sm:hidden fixed bottom-0 inset-x-0 z-50 bg-surface border-t border-white/8 flex">
         {/* My Albums */}
         <button
-          onClick={() => { setQuery(""); setResults([]); setPage("rankings") }}
+          onClick={() => { setQuery(""); setPage("rankings") }}
           className={`flex-1 flex flex-col items-center justify-center gap-1 py-3 transition-colors ${page === "rankings" ? "text-cream" : "text-taupe/40"}`}
         >
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
